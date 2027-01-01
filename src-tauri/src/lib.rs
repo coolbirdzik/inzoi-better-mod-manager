@@ -2,6 +2,7 @@ mod portable;
 pub use portable::apply_from_cli;
 mod app_updates;
 mod archives;
+mod conflicts;
 mod credentials;
 mod curseforge;
 mod discovery;
@@ -18,6 +19,7 @@ mod recycle_bin;
 mod staging;
 mod thumbnails;
 mod update_check_log;
+mod variants;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -349,7 +351,7 @@ fn index_managed_folder(store: &mut Store) -> Vec<String> {
         }
     }
     let (candidates, mut warnings) = scan_with_options(&root, store.settings.scan_subfolders);
-    let known: std::collections::HashSet<_> = store
+    let mut known: std::collections::HashSet<_> = store
         .mods
         .iter()
         .filter_map(|m| Path::new(&m.path).canonicalize().ok())
@@ -372,18 +374,7 @@ fn index_managed_folder(store: &mut Store) -> Vec<String> {
             ));
             continue;
         }
-        if store
-            .mods
-            .iter()
-            .any(|m| m.project.eq_ignore_ascii_case(&candidate.project))
-        {
-            warnings.push(format!(
-                "Duplicate managed project skipped: {} ({})",
-                candidate.project,
-                path.display()
-            ));
-            continue;
-        }
+        known.insert(path);
         candidate.id = uuid::Uuid::new_v4().to_string();
         candidate.managed = true;
         candidate.enabled = false;
@@ -590,6 +581,44 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+fn same_import_bytes(source: &Path, saved: &Path) -> Result<bool> {
+    fn files(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, u64>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in WalkDir::new(root).follow_links(false) {
+            let entry = entry.map_err(err)?;
+            if entry.file_type().is_symlink() {
+                return Err("Symbolic links are not accepted in imported mods".into());
+            }
+            if entry.file_type().is_file() {
+                let relative = entry.path().strip_prefix(root).map_err(err)?;
+                if relative != Path::new(".inzoimm-owner") {
+                    files.insert(relative.to_path_buf(), entry.metadata().map_err(err)?.len());
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    if fs::read(source.join("mod_manifest.json")).map_err(err)?
+        != fs::read(saved.join("mod_manifest.json")).map_err(err)?
+    {
+        return Ok(false);
+    }
+    let content = files(source)?;
+    if content != files(saved)? {
+        return Ok(false);
+    }
+    for relative in content.keys() {
+        if download_storage::hash(&source.join(relative))?
+            != download_storage::hash(&saved.join(relative))?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 fn import_folder_core(path: String, state: &State) -> Result<()> {
     import_folder_with_options(path, true, state)
@@ -622,13 +651,15 @@ fn import_folder_to_library(
     }
     let mut s = state.store.lock().map_err(err)?;
     if destination.is_none()
-        && mods.iter().any(|m| {
-            s.mods
-                .iter()
-                .any(|x| x.project.eq_ignore_ascii_case(&m.project))
+        && mods.iter().any(|incoming| {
+            s.mods.iter().any(|saved| {
+                saved.project.eq_ignore_ascii_case(&incoming.project)
+                    && same_import_bytes(Path::new(&incoming.path), Path::new(&saved.path))
+                        .unwrap_or(false)
+            })
         })
     {
-        return Err("One of these projects already exists in your library".into());
+        return Err("An identical copy is already in your library".into());
     }
     let library = destination
         .as_ref()
@@ -1489,6 +1520,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            conflicts::scan_mod_conflicts,
+            variants::use_mod_variant,
             app_updates::check_app_update_fallback,
             discovery::discover_mods,
             discovery::list_scan_drives,
@@ -1962,6 +1995,28 @@ mod lifecycle_tests {
         assert!(import_folder_core(source.to_string_lossy().into_owned(), &state).is_err());
         assert_eq!(state.store.lock().unwrap().mods.len(), 1);
         assert!(source.join("payload.pak").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn import_different_payload_keeps_both_copies_of_one_project() {
+        let (root, state, source) = fixture();
+        import_folder_core(source.to_string_lossy().into_owned(), &state).unwrap();
+        fs::write(source.join("payload.pak"), b"second copy").unwrap();
+        import_folder_core(source.to_string_lossy().into_owned(), &state).unwrap();
+        assert!(import_folder_core(source.to_string_lossy().into_owned(), &state).is_err());
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.mods.len(), 2);
+        assert_eq!(store.mods[0].project, store.mods[1].project);
+        assert_ne!(store.mods[0].path, store.mods[1].path);
+        assert_ne!(
+            fs::read(Path::new(&store.mods[0].path).join("payload.pak")).unwrap(),
+            b"second copy"
+        );
+        assert_eq!(
+            fs::read(Path::new(&store.mods[1].path).join("payload.pak")).unwrap(),
+            b"second copy"
+        );
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

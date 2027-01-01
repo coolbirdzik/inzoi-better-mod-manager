@@ -6,7 +6,7 @@ A desktop mod library for **inZOI**, built with Svelte 5, Tauri 2 and Rust. Brow
 
 [Download the latest release](https://github.com/coolbirdzik/inzoi-better-mod-manager/releases/latest) · [Build status](https://github.com/coolbirdzik/inzoi-better-mod-manager/actions/workflows/release.yml) · [Report an issue](https://github.com/coolbirdzik/inzoi-better-mod-manager/issues) · [Support via PayPal](https://paypal.me/coolbirdv)
 
-![inZOI Better Mod Manager on Windows, showing the mod grid, details panel, app version and author credit](docs/images/library-grid.jpg)
+![All mods in the blue theme with the conflict summary and flagged mod cards](docs/images/library-grid.jpg)
 
 I started this project after losing my mod collection while using Vortex. That experience motivated me to build a manager with more visible control over local files; it is not a technical finding about what caused that loss.
 
@@ -14,6 +14,7 @@ I started this project after losing my mod collection while using Vortex. That e
 
 - **One library:** installed game mods, managed mods, attached source folders and downloaded archives appear together. Filter by source, status or tags; search names, authors, projects and paths.
 - **Grid and list views:** thumbnails, source badges, sorting, keyboard navigation, Back/Forward history, context menus and a resizable details panel.
+- **Conflicts in All mods:** enabled mods are checked locally. The library marks affected cards and lists the projects, data patches and Unreal assets involved.
 - **Enable and disable mods:** imported mods start disabled. Existing game mods get a library backup before the app manages them. Only one version of a ProjectName can be enabled at once.
 - **Recoverable removal:** mod files go to the system Recycle Bin (Windows) or Trash (macOS). Removing a source folder only detaches it from the library.
 - **Downloads:** receive inZOI Nexus `nxm://` links or paste a CurseForge file/project URL. Queue downloads, cancel, retry and open saved files. ZIP, 7z and RAR downloads are installed automatically: mods with `mod_manifest.json` are imported beside the archive, and loose legacy PAK files are copied into `~mods`.
@@ -44,6 +45,18 @@ This is an actively developed project. Back up your mod folders before trying a 
 3. Select a mod to see its description, source, metadata and tags. Use its switch or the details panel to enable/disable it.
 4. In **Settings**, add Nexus and/or CurseForge API keys when you want downloads or update checks. Both are optional for browsing local files.
 5. Optionally register the app for Nexus `nxm` links. This changes which application receives those links on Windows.
+
+### Check mod conflicts
+
+Open **All mods** to run the read-only scan in the background. The **Mod conflicts** row shows the scan summary. Expand it to see affected mods, files and targets, or choose **Mod conflicts** in the **Status** filter to show only flagged cards. Use the refresh icon in the conflict row to scan again.
+
+An affected card shows the warning and the name of a related mod. Select **Fix** to choose a copy when the project is duplicated, or choose a mod to disable for other overlaps. The library scans again after the change.
+
+Copies with the same `ProjectName` share one card. Open **Copies** to compare thumbnails, version numbers, authors, sources, paths, activation status, and the date and time each copy was added. The file's release time also appears when the library has it from the provider. **View mod** opens that copy’s details. **Use this copy** enables the selected copy and disables the other active copies of the project, keeping them in the library.
+
+The detector checks for duplicate `ProjectName` values, overlapping ModKit `JsonPatch` operations and shared Unreal asset paths in PAK/IoStore containers. The report shows coverage warnings for unreadable indexes and skips legacy PAKs when the Mod Enabler is missing. The results are based on files on disk. Actual load order and Lua behavior require in-game verification.
+
+Stock skeleton, standard material and localization packages bundled by multiple ModKit cooks appear under **Shared ModKit dependencies**. The mod cards continue to flag explicit overrides and overlapping data patches.
 
 ### Nexus Mods and CurseForge
 
@@ -76,9 +89,9 @@ Older inZOI mods are loose `.pak` files (with `.utoc`, `.ucas` and sometimes `.s
 
 ## Screenshots
 
-The images below were captured from the running Windows desktop app with an existing library. They show the current source checkout, which can be ahead of a published release. Mod thumbnails and names belong to their respective creators.
+The grid and list screenshots show the current interface on Windows with a sample library. The source checkout can be ahead of a published release.
 
-![List view with source badges, activation switches and mod details](docs/images/library-list.jpg)
+![All mods list filtered to affected mods, with the conflict report expanded](docs/images/library-list.jpg)
 
 ## Development
 

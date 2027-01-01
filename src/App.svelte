@@ -22,6 +22,10 @@
  import ModDetailsDialog from './lib/ModDetailsDialog.svelte';
  import { modDescription } from './lib/description';
  import ModCheckLog from './lib/ModCheckLog.svelte';
+ import ModConflicts from './lib/ModConflicts.svelte';
+ import ModVariants from './lib/ModVariants.svelte';
+ import { collectVariants, displayVariants, libraryDate, variantKey } from './lib/mod-variants';
+ import { IconAlertTriangle } from '@tabler/icons-svelte';
  import {checkFailureCode,redactCheckLog,formatCheckLog,validCheckLogs,savedCheckLogs,type CheckLog} from './lib/check-log';
  import ResizableInspector from './lib/ResizableInspector.svelte';
  import SourceManager, {type ManagedSource} from './lib/SourceManager.svelte';
@@ -29,7 +33,7 @@
  import { folders, inside, pathKey, normalizePath, folderName, modFolder, sourceFolders, webLinks, modOrigin, modEnablerUrl, type Folder } from './lib/library';
  import ModDiscovery from './lib/ModDiscovery.svelte';
  import type {Discovery,DiscoveryProgress} from './lib/types';
- import type { Mod, Snapshot, Settings, ModUpdate, InstallReport } from './lib/types';
+ import type { Mod, Snapshot, Settings, ModUpdate, InstallReport, ConflictMod, ConflictReport } from './lib/types';
  import { initialLibrarySort, saveLibrarySort, sortLibrary, type LibrarySort } from './lib/library-sort';
  const openFolder=(path:string)=>invoke<void>('open_folder',{path});
  let data=$state<Snapshot|null>(null), query=$state(''), filter=$state('all'), selected=$state(''), busy=$state(false), error=$state(''), message=$state(''), messageParams=$state<Record<string,string|number>>({}), enablerNoticeHidden=$state(false);
@@ -109,10 +113,10 @@
  function showLink(info:NexusInfo){
   const same=(other:NexusInfo)=>(other.provider??'nexus')===(info.provider??'nexus')&&other.slug===info.slug&&other.mod_id===info.mod_id&&other.file_id===info.file_id;
   if((nexus&&same(nexus))||waitingLinks.some(same)||jobs.some(j=>same(j.info)&&!['failed','cancelled'].includes(j.status)))return;
-  if(!keyReady(info)||busy||updating||onboardingOpen||settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||metadataOpen||discoveryOpen){waitingLinks.push(info);return}activateLink(info);
+  if(!keyReady(info)||busy||updating||onboardingOpen||settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||conflictAction||variantDialog!==null||metadataOpen||discoveryOpen){waitingLinks.push(info);return}activateLink(info);
  }
  function dismissLink(){linkOpen=false;nexus=null}
- $effect(()=>{if(waitingLinks[0]&&keyReady(waitingLinks[0])&&!busy&&!updating&&!onboardingOpen&&!settingsOpen&&!editOpen&&!linkOpen&&!importOpen&&!downloadsOpen&&!checkLogsOpen&&!metadataOpen&&!discoveryOpen&&waitingLinks.length)activateLink(waitingLinks.shift()!)});
+ $effect(()=>{if(waitingLinks[0]&&keyReady(waitingLinks[0])&&!busy&&!updating&&!onboardingOpen&&!settingsOpen&&!editOpen&&!linkOpen&&!importOpen&&!downloadsOpen&&!checkLogsOpen&&!conflictAction&&variantDialog===null&&!metadataOpen&&!discoveryOpen&&waitingLinks.length)activateLink(waitingLinks.shift()!)});
  function patchJob(id:string,patch:Partial<DownloadJob>){jobs=jobs.map(job=>job.info.request_id===id?{...job,...patch}:job)}
  $effect(()=>{if(!processing&&!updating&&!busy&&!queuePaused&&jobs.some(j=>j.status==='queued'))void processQueue()});
  let downloadHandoff=$state<DownloadHandoff>(),downloadsButton=$state<HTMLButtonElement>(),downloadConfirmation=$state<HTMLDivElement>();
@@ -144,6 +148,114 @@
  function openDownloads(){if(updating)return;metadataOpen=false;checkLogsOpen=false;settingsOpen=false;editOpen=false;importOpen=false;dismissLink();downloadsOpen=true}
  let modChecks=$state<Record<string,ModUpdate|undefined>>({}),modCheckErrors=$state<Record<string,string>>({}),checkingMods=$state(false),checkingId=$state(''),modChecksDone=$state(false);
  let checkLogsOpen=$state(false),checkLogLoading=$state(false),checkLogError=$state(''),checkLogPath=$state(''),checkLogCopied=$state(false),checkLogFallback=$state('');
+ let conflictLoading=$state(false), conflictError=$state('');
+ let conflictAction=$state<Mod|null>(null);
+ let variantDialog=$state<string|null>(null), usingVariant=$state(false);
+ let preferredCopies=$state.raw(new Map<string,string>());
+ let libraryRevision=$state(0), conflictRevision=$state(-1);
+ let lastConflictReport=$state.raw<ConflictReport|null>(null);
+ const conflictReport=$derived(libraryRevision===conflictRevision?lastConflictReport:null);
+ const conflictsById=$derived.by(()=>{
+  const counts=new Map<string,{count:number;strong:boolean;peer:string}>();
+  for(const finding of conflictReport?.findings??[]){
+   const ids=new Set(finding.mods.map(mod=>mod.mod_id));
+   for(const id of ids){
+    const previous=counts.get(id);
+    const peer=previous?.peer||finding.mods.find(mod=>mod.mod_id!==id)?.name||'';
+    counts.set(id,{count:(previous?.count??0)+1,strong:!!previous?.strong||finding.level==='conflict',peer});
+   }
+  }
+  return counts;
+ });
+ const conflictChoices=$derived.by(()=>{
+  const id=conflictAction?.id;
+  if(!id)return [];
+  const participants=new Map<string,ConflictMod>();
+  for(const finding of conflictReport?.findings??[]){
+   if(finding.mods.some(mod=>mod.mod_id===id)){
+    for(const mod of finding.mods)participants.set(mod.mod_id,mod);
+   }
+  }
+  const enabledIds=new Set(libraryMods.filter(mod=>mod.enabled).map(mod=>mod.id));
+  return [...participants.values()].filter(mod=>enabledIds.has(mod.mod_id))
+   .sort((a,b)=>Number(b.mod_id===id)-Number(a.mod_id===id)||a.name.localeCompare(b.name,language.code)||a.path.localeCompare(b.path,language.code));
+ });
+ async function scanConflicts(){
+  if(conflictLoading||busy||updating||!data)return;
+  const revision=libraryRevision;
+  conflictLoading=true;
+  conflictError='';
+  try{
+   const report=await invoke<ConflictReport>('scan_mod_conflicts');
+   if(revision===libraryRevision)lastConflictReport=report;
+  }catch(e){
+   if(revision===libraryRevision){lastConflictReport=null;conflictError=String(e).replace(/^Error: /,'')}
+  }finally{
+   if(revision===libraryRevision)conflictRevision=revision;
+   conflictLoading=false;
+  }
+ }
+ function inspectConflict(member:ConflictMod){
+  const mod=libraryMods.find(m=>m.id===member.mod_id);
+  if(!mod)return;
+  navigate({filter:'all',folder:'',query:'',tagFilter:'',selected:mod.id,manageSources:false,legacy:!!mod.legacy});
+  requestAnimationFrame(()=>{
+   const row=modItems?.querySelector<HTMLButtonElement>('.mod-row.selected');
+   row?.focus({preventScroll:true});
+   row?.scrollIntoView({block:'nearest'});
+  });
+ }
+ function openConflictAction(mod:Mod){
+  if(busy||updating||!conflictsById.has(mod.id))return;
+  if(conflictReport?.findings.some(finding=>finding.kind==='project'&&finding.mods.some(copy=>copy.mod_id===mod.id))&&openVariants(mod))return;
+  closeContext();
+  selected=mod.id;
+  conflictAction=mod;
+  error='';
+ }
+ function openVariants(mod:Mod){
+  const key=variantKey(mod);
+  if(key===null||busy||updating||(variantGroups.get(key)?.length??0)<2)return false;
+  closeContext();
+  variantDialog=key;
+  error='';
+  return true;
+ }
+ function viewVariant(mod:Mod){
+  const key=variantKey(mod);
+  if(key!==null)preferredCopies=new Map(preferredCopies).set(key,mod.id);
+  variantDialog=null;
+  if(filtered.some(item=>item.id===mod.id))selected=mod.id;
+  else navigate({filter:'all',folder:'',query:'',tagFilter:'',selected:mod.id,manageSources:false,legacy:false});
+  requestAnimationFrame(()=>modItems?.querySelector<HTMLButtonElement>('.mod-row.selected')?.focus({preventScroll:true}));
+ }
+ async function useVariant(mod:Mod){
+  const key=variantKey(mod);
+  if(key===null||variantDialog!==key||!dialogCopies.some(copy=>copy.id===mod.id))return;
+  await run(async()=>{
+   usingVariant=true;
+   try{
+    let id:string;
+    try{id=await invoke<string>('use_mod_variant',{id:mod.id})}
+    finally{await refresh()}
+    const current=libraryMods.find(copy=>copy.id===id);
+    if(current)viewVariant(current);
+    else variantDialog=null;
+    message='modCopyUsed';
+    messageParams={name:mod.name||mod.project};
+   }finally{usingVariant=false}
+  });
+ }
+ async function resolveConflict(id:string){
+  const mod=libraryMods.find(mod=>mod.id===id&&mod.enabled);
+  if(!mod||!conflictAction||conflictLoading||!conflictChoices.some(choice=>choice.mod_id===id))return;
+  if(await setEnabled(mod,false,false)){
+   conflictAction=null;
+   message='conflictModDisabled';
+   messageParams={name:mod.name||mod.project};
+   requestAnimationFrame(()=>(modItems?.querySelector<HTMLButtonElement>('.mod-row.selected')??input)?.focus({preventScroll:true}));
+  }
+ }
  let checkLogs=$state<CheckLog[]>(savedCheckLogs());
  function saveCheckLog(entry:CheckLog){
   const clean=(value:string,limit:number)=>redactCheckLog(value,[nexusKey,curseforgeKey]).slice(0,limit);
@@ -163,6 +275,10 @@
  let modSections=$state<Record<string,boolean>>({});
  let checkGeneration=0;
  const libraryMods=$derived((data?.mods??[]).filter(m=>!m.superseded_by));
+ const variantGroups=$derived(collectVariants(libraryMods));
+ const dialogCopies=$derived(variantDialog===null?[]:sortLibrary(variantGroups.get(variantDialog)??[],'newest',{},language.code));
+ const modernCount=$derived(displayVariants(libraryMods.filter(mod=>!mod.legacy)).length);
+ const dateFormat=$derived(new Intl.DateTimeFormat(language.code,{dateStyle:'medium',timeStyle:'short'}));
  const categoryLabels:Record<CategoryKey,TranslationKey>={outfits:'categoryOutfits',hairstyle:'categoryHairstyle',faceMakeup:'categoryFaceMakeup',accessories:'categoryAccessories',gameplay:'categoryGameplay',other:'categoryOther'};
  function categoryLabel(category:ModCategory){return category.key?t(categoryLabels[category.key]):category.name??''}
  const categories=$derived(new Map(libraryMods.map(m=>[m.id,modCategory(m)])));
@@ -201,6 +317,12 @@
  async function chooseThumbnail(m:Mod){await run(async()=>{const path=await open({multiple:false,title:t('chooseThumbnail'),filters:[{name:t('imageFiles'),extensions:['png','jpg','jpeg','webp']}]});if(path){await invoke('set_mod_thumbnail',{id:m.id,path});await refresh()}})}
  let folder=$state(''), tagFilter=$state(''), manageSources=$state(false), sourceQuery=$state(''), legacyView=$state(false);
  const sourcesView=$derived(manageSources);
+ const allModsPage=$derived(!settingsOpen&&!sourcesView&&!legacyView&&!folder);
+ $effect(()=>{
+  if(settingsOpen||sourcesView||!data||onboardingOpen||busy||updating||conflictLoading||conflictRevision===libraryRevision)return;
+  const timer=setTimeout(()=>void scanConflicts(),150);
+  return ()=>clearTimeout(timer);
+ });
  const attachedSources=$derived(sourceFolders(data?.settings));
  const folderTree=$derived(folders(data?.settings,libraryMods));
  const currentFolder=$derived(folderTree.find(f=>pathKey(f.path)===pathKey(folder)));
@@ -224,7 +346,7 @@
   window.history.pushState({inzoimm:historySession,index:locationIndex},'');restoreLocation(nextLocation);
  }
  function restoreLocation(point:Location){manageSources=point.manageSources;legacyView=point.legacy??false;filter=point.filter;folder=point.folder;query=point.query;tagFilter=point.tagFilter;selected=point.selected;requestAnimationFrame(()=>{if(modList)modList.scrollTop=point.scroll})}
- function historyMove(delta:number){if(settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||metadataOpen||discoveryOpen||updating)return;closeContext();if(delta<0?!canBack:!canForward)return;locations[locationIndex]=location();window.history.go(delta)}
+ function historyMove(delta:number){if(settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||conflictAction||variantDialog!==null||metadataOpen||discoveryOpen||updating)return;closeContext();if(delta<0?!canBack:!canForward)return;locations[locationIndex]=location();window.history.go(delta)}
  function historyPop(e:PopStateEvent){if(e.state?.inzoimm!==historySession||!locations[e.state.index])return;locations[locationIndex]=location();locationIndex=e.state.index;closeContext();restoreLocation(locations[locationIndex])}
  function mouseNavigation(e:MouseEvent){if(e.button!==3&&e.button!==4)return;e.preventDefault();e.stopPropagation();if(e.type==='mouseup')historyMove(e.button===3?-1:1)}
  function browse(path:string){navigate({folder:path,filter:'all',selected:'',manageSources:false})}
@@ -326,25 +448,36 @@
   return items;
  });
  function inGame(mod:Mod){return !!data&&(inside(mod.path,data.settings.mods_dir)||!!data.settings.paks_dir&&inside(mod.path,data.settings.paks_dir))}
- const filtered=$derived(sortLibrary(libraryMods.filter(m=>(filter==='all'||filter==='enabled'&&m.enabled||filter==='disabled'&&!m.enabled||filter==='updates'&&modChecks[m.id]?.status==='available')&&(folder||legacyView===!!m.legacy)&&(!folder||(query.trim()||tagFilter?inside(m.path,folder):pathKey(normalizePath(m.path).split('/').slice(0,-1).join('/'))===pathKey(folder)||pathKey(m.path)===pathKey(folder)))&&(!tagFilter||(m.tags??[]).includes(tagFilter))&&`${m.name} ${m.author} ${m.project} ${m.path} ${(m.tags??[]).join(' ')} ${categoryLabel(categoryOf(m))}`.toLowerCase().includes(query.toLowerCase())),librarySort,modChecks,language.code));
+ const filtered=$derived(sortLibrary(libraryMods.filter(m=>(filter==='all'||filter==='enabled'&&m.enabled||filter==='disabled'&&!m.enabled||filter==='updates'&&modChecks[m.id]?.status==='available'||filter==='conflicts'&&conflictsById.has(m.id))&&(folder||legacyView===!!m.legacy)&&(!folder||(query.trim()||tagFilter?inside(m.path,folder):pathKey(normalizePath(m.path).split('/').slice(0,-1).join('/'))===pathKey(folder)||pathKey(m.path)===pathKey(folder)))&&(!tagFilter||(m.tags??[]).includes(tagFilter))&&`${m.name} ${m.author} ${m.project} ${m.path} ${(m.tags??[]).join(' ')} ${categoryLabel(categoryOf(m))}`.toLowerCase().includes(query.toLowerCase())),librarySort,modChecks,language.code));
  // Rendering, selection fallback and keyboard navigation all follow this one order.
- const groups=$derived(groupByCategory?groupMods(filtered,categoryOf,categoryLabel,language.code):[{category:{id:''} as ModCategory,mods:filtered}]);
+ const visibleCards=$derived(displayVariants(filtered,selected,preferredCopies));
+ const groups=$derived(groupByCategory?groupMods(visibleCards,categoryOf,categoryLabel,language.code):[{category:{id:''} as ModCategory,mods:visibleCards}]);
  const ordered=$derived(groups.flatMap(group=>group.mods));
  const showGroups=$derived(groups.length>1);
  const errorMessage=$derived(errorText(error,['desktopRequired','nexusApiKeyRequired','nexusKeyLoadFailed','nexusKeySaveFailed','curseforgeKeyLoadFailed','curseforgeKeySaveFailed','curseforgeApiKeyRequired','nxmHandlerMissing']));
  const active=$derived(ordered.find(m=>m.id===selected)??ordered[0]);
  async function run(action:()=>Promise<void>){if(busy||updating)return false;busy=true;error='';message='';messageParams={};try{await action();return true}catch(e){error=String(e);return false}finally{busy=false}}
- async function refresh(){data=await invoke<Snapshot>('snapshot')}
+ async function refresh(){data=await invoke<Snapshot>('snapshot');libraryRevision++}
  async function add(){await run(async()=>{const p=await open({directory:true,multiple:false,title:t('chooseImportFolder')});if(p){addingSource=false;importPath=p;importRecursive=data?.settings.scan_subfolders??true;importOpen=true}})}
  async function importFolder(){await run(async()=>{const report=await invoke<InstallReport|null>('import_folder',{path:importPath,scanSubfolders:importRecursive});await refresh();importOpen=false;if(report?.legacy)revealInstall(report);else message='folderImported'})}
  async function addZip(){await run(async()=>{const p=await open({multiple:false,filters:[{name:t('zipArchive'),extensions:['zip','7z','rar']}]});if(p){const report=await installArchive('import_zip',p);if(!report)return;await refresh();revealInstall(report)}})}
  function editMod(m:Mod){selected=m.id;editName=m.name;editDescription=m.description;editOpen=true}
- async function toggle(m:Mod){
-  await run(async()=>{
-   const enabled=!m.enabled;
+ function toggle(m:Mod){
+  const key=variantKey(m);
+  if(!m.enabled&&key!==null&&variantGroups.get(key)?.some(copy=>copy.enabled)){
+   openVariants(m);
+   return;
+  }
+  return setEnabled(m,!m.enabled);
+ }
+ function setEnabled(m:Mod,enabled:boolean,selectTarget=true){
+  return run(async()=>{
    modToggle={name:m.name||m.project,enabled};
    try{
-    try{selected=await invoke<string>('set_mod_enabled',{id:m.id,enabled})}
+    try{
+     const id=await invoke<string>('set_mod_enabled',{id:m.id,enabled});
+     if(selectTarget||selected===m.id)selected=id;
+    }
     finally{await refresh()}
    }finally{modToggle=null}
   });
@@ -355,7 +488,7 @@
   catch(primary){try{const metadata=await invoke<ConstructorParameters<typeof Update>[0]|null>('check_app_update_fallback');return metadata?new Update(metadata):null}catch(fallback){throw new Error(`${String(primary)}; GitHub API: ${String(fallback)}`)}}
  }
  let checkingApp=$state(false), availableVersion=$state(''), updatePrompt=$state(false), installFailed=$state(false);
- const appIdle=()=>!(checkingMods||updating||busy||nexusKeySaving||curseforgeKeySaving||processing||pendingCount||settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||metadataOpen||discoveryOpen);
+ const appIdle=()=>!(checkingMods||updating||busy||nexusKeySaving||curseforgeKeySaving||processing||pendingCount||settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||conflictAction||variantDialog!==null||metadataOpen||discoveryOpen);
  // Only checks. Installing closes and restarts the app, so that always waits for the user's choice.
  async function updates(){
   if(checkingApp||availableVersion||!appIdle())return;
@@ -380,7 +513,7 @@
   void loadNexusKey();void loadCurseforgeKey();void loadCheckLog();void refreshNxmRegistration();
   refresh().then(()=>invoke<boolean>('init_paks_dir').then(changed=>changed?refresh():undefined).catch(()=>{})).catch(e=>error=String(e));void updates();const updateTimer=setInterval(()=>void updates(),60_000);invoke<{request_id:string;mod_id:number;file_id:number;url:string}[]>('pending_links').then(links=>{if(links.length){for(const info of links)showLink(info);}}).catch(e=>error=String(e));const progressUnlisten=listen<{request_id:string;received:number;total:number|null}>('nexus-download-progress',e=>{const job=jobs.find(j=>j.info.request_id===e.payload.request_id);if(job&&['downloading','cancelling'].includes(job.status))patchJob(e.payload.request_id,{received:e.payload.received,total:e.payload.total})});const unlisten=listen<{request_id:string;mod_id:number;file_id:number;url:string}>('nexus-link',e=>showLink(e.payload));getCurrent().then(urls=>{for(const u of urls??[])if(u.startsWith('nxm:'))void receiveLink(u)}).catch(e=>error=String(e));return()=>{clearInterval(updateTimer);void unlisten.then(f=>f());void progressUnlisten.then(f=>f())};
  });
- function focusDialog(node:HTMLElement){const previous=document.activeElement as HTMLElement|null;const controls=()=>Array.from(node.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]')).filter(el=>el.offsetParent!==null);queueMicrotask(()=>(node.querySelector<HTMLElement>('[data-autofocus]:not(:disabled)')??controls()[0])?.focus());const trap=(e:KeyboardEvent)=>{if(e.key!=='Tab')return;const all=controls();if(!all.length){e.preventDefault();return}const first=all[0],last=all[all.length-1];if(e.shiftKey&&(document.activeElement===first||document.activeElement===node||!node.contains(document.activeElement))){e.preventDefault();last.focus()}else if(!e.shiftKey&&(document.activeElement===last||!node.contains(document.activeElement))){e.preventDefault();first.focus()}};node.addEventListener('keydown',trap);return{destroy(){node.removeEventListener('keydown',trap);if(previous?.isConnected)previous.focus()}};}
+ function focusDialog(node:HTMLElement){const previous=document.activeElement as HTMLElement|null;const controls=()=>Array.from(node.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),summary,[tabindex="0"]')).filter(el=>el.offsetParent!==null);queueMicrotask(()=>(node.querySelector<HTMLElement>('[data-autofocus]:not(:disabled)')??controls()[0])?.focus());const trap=(e:KeyboardEvent)=>{if(e.key!=='Tab')return;const all=controls();if(!all.length){e.preventDefault();return}const first=all[0],last=all[all.length-1];if(e.shiftKey&&(document.activeElement===first||document.activeElement===node||!node.contains(document.activeElement))){e.preventDefault();last.focus()}else if(!e.shiftKey&&(document.activeElement===last||!node.contains(document.activeElement))){e.preventDefault();first.focus()}};node.addEventListener('keydown',trap);return{destroy(){node.removeEventListener('keydown',trap);if(previous?.isConnected)previous.focus()}};}
  async function saveSettings(){
   if(!draft)return;
   const settings={...draft,staging_dir:draft.staging_dir?.trim()??'',paks_dir:draft.paks_dir??''};
@@ -399,7 +532,7 @@
   });
  }
  function openSettings(){if(updating||onboardingOpen)return;closeDiscovery();metadataOpen=false;checkLogsOpen=false;draft=data?{...data.settings,scan_subfolders:data.settings.scan_subfolders??true}:null;editOpen=false;dismissLink();downloadsOpen=false;importOpen=false;settingsOpen=true;void refreshNxmRegistration();queueMicrotask(()=>document.querySelector<HTMLElement>('.settings-page select')?.focus());}
- function keyboard(e:KeyboardEvent){if(e.altKey&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();historyMove(e.key==='ArrowLeft'?-1:1);return}if(context)return;if((e.ctrlKey||e.metaKey)&&e.key===','){e.preventDefault();openSettings();return}if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();if(!settingsOpen&&!editOpen&&!linkOpen&&!importOpen&&!downloadsOpen&&!checkLogsOpen&&!metadataOpen&&!discoveryOpen)input?.focus();return}if(e.key==='Escape'){closeDiscovery();settingsOpen=false;dismissLink();editOpen=false;importOpen=false;downloadsOpen=false;checkLogsOpen=false;metadataOpen=false}if(settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||metadataOpen||discoveryOpen||sourcesView)return;if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||e.target instanceof HTMLSelectElement)return;if(['ArrowDown','ArrowUp',...(view==='grid'?['ArrowLeft','ArrowRight']:[])].includes(e.key)){
+ function keyboard(e:KeyboardEvent){if(variantDialog!==null){if(e.key==='Escape'&&!usingVariant){e.preventDefault();variantDialog=null}return}if(conflictAction){if(e.key==='Escape'&&!busy){e.preventDefault();conflictAction=null}return}if(e.altKey&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();historyMove(e.key==='ArrowLeft'?-1:1);return}if(context)return;if((e.ctrlKey||e.metaKey)&&e.key===','){e.preventDefault();openSettings();return}if((e.ctrlKey||e.metaKey)&&e.key==='k'){e.preventDefault();if(!settingsOpen&&!editOpen&&!linkOpen&&!importOpen&&!downloadsOpen&&!checkLogsOpen&&!metadataOpen&&!discoveryOpen)input?.focus();return}if(e.key==='Escape'){closeDiscovery();settingsOpen=false;dismissLink();editOpen=false;importOpen=false;downloadsOpen=false;checkLogsOpen=false;metadataOpen=false}if(settingsOpen||editOpen||linkOpen||importOpen||downloadsOpen||checkLogsOpen||metadataOpen||discoveryOpen||sourcesView)return;if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement||e.target instanceof HTMLSelectElement)return;if(['ArrowDown','ArrowUp',...(view==='grid'?['ArrowLeft','ArrowRight']:[])].includes(e.key)){
   e.preventDefault();const i=ordered.findIndex(m=>m.id===active?.id);
   const cards=Array.from(modItems?.querySelectorAll<HTMLButtonElement>('.mod-row')??[]);
   let next=i<0?0:i+(e.key==='ArrowDown'||e.key==='ArrowRight'?1:-1);
@@ -420,12 +553,13 @@
  <aside>
   <div class="aside-content">
   <div class="brand"><img src="/app-icon.png" alt=""/><div>inZOI<span>Better Mod Manager</span></div></div>
-  <button class:chosen={!sourcesView&&!legacyView&&!settingsOpen} onclick={()=>chooseFilter('all')}><IconBox size={18}/>{t('allMods')}<span class="all-mods-counts"><small>{libraryMods.length-legacyMods.length}</small>{#if modUpdateCount}<small class="mod-update-count" aria-label={t('modUpdatesFilter',{count:modUpdateCount})} title={t('modUpdatesFilter',{count:modUpdateCount})}>{modUpdateCount}</small>{/if}</span></button>
+  <button class:chosen={!sourcesView&&!legacyView&&!settingsOpen} onclick={()=>chooseFilter('all')}><IconBox size={18}/>{t('allMods')}<span class="all-mods-counts"><small>{modernCount}</small>{#if modUpdateCount}<small class="mod-update-count" aria-label={t('modUpdatesFilter',{count:modUpdateCount})} title={t('modUpdatesFilter',{count:modUpdateCount})}>{modUpdateCount}</small>{/if}</span></button>
   {#if showLegacyEntry}<button class="legacy-entry" class:chosen={!sourcesView&&legacyView&&!settingsOpen} onclick={openLegacy}><IconArchive size={18}/>{t('legacyPakMods')}{#if data?.mod_enabler===false&&legacyMods.length}<small class="legacy-warning" aria-label={t('modEnablerStatusMissing')} title={t('modEnablerStatusMissing')}>!</small>{/if}<small>{legacyMods.length}</small></button>{/if}
   <div class="aside-row">
    <button class="aside-row-main" title={modChecksDone?t('modCheckSummary',{count:modUpdateCount,failed:libraryMods.filter(m=>!!modCheckErrors[m.id]).length}):undefined} disabled={checkingMods||updating||!data||!nexusKeyReady||!curseforgeKeyReady} onclick={()=>checkMods()}><IconRefresh size={18} class={checkingMods?'spin':''}/><span class="aside-row-label">{t(checkingMods?'checkingModUpdates':'checkModUpdates')}</span>{#if modUpdateCount}<small>{modUpdateCount}</small>{/if}</button>
    <button class="icon check-log-link" aria-label={t('viewCheckLog')} title={t('viewCheckLog')} disabled={updating} onclick={openCheckLog}><IconHistory size={16}/></button>
   </div>
+
   </div>
   <div class="aside-bottom"><button class="downloads-button" bind:this={downloadsButton} class:chosen={downloadsOpen} disabled={updating} onclick={openDownloads}><IconDownload size={18}/>{t('downloads')}{#if pendingCount}<small class="download-count">{pendingCount}</small>{:else if jobs.some(job=>job.status==='failed'||job.status==='importFailed')}<small class="download-count" aria-label={t('downloadFailed')}>!</small>{/if}</button>
    <button disabled={updating} title="Ctrl ," class:chosen={settingsOpen} aria-label={t('settings')} aria-describedby={settingsCount?'settings-count':undefined} aria-current={settingsOpen?'page':undefined} onclick={openSettings}>
@@ -436,7 +570,7 @@
  <main class:settings-main={settingsOpen}>
   {#if settingsOpen}<section class="settings-page" aria-label={t('settings')}>
   <div class="settings-head"><button class="icon" aria-label={t('backToLibrary')} title={t('backToLibrary')} onclick={()=>settingsOpen=false}><IconArrowLeft size={18}/></button><div class="settings-title"><h1>{t('librarySettings')}</h1><p>{t('settingsHint')}</p></div><button class="primary" disabled={busy||updating||!draft} onclick={()=>void saveSettings()}>{t('saveSettings')}</button></div>
-  {#if error}<div class="notice error" role="alert">{t('operationFailed')}: {errorMessage}<button class="icon" onclick={()=>error=''} aria-label={t('closeError')}><IconX size={16}/></button></div>{/if}
+  {#if error&&!conflictAction&&variantDialog===null}<div class="notice error" role="alert">{t('operationFailed')}: {errorMessage}<button class="icon" onclick={()=>error=''} aria-label={t('closeError')}><IconX size={16}/></button></div>{/if}
   {#if message}<div class="notice" role="status">{t(message as TranslationKey,{version:update?.version??'',...messageParams})}</div>{/if}
   <div class="settings-body">
    <div class="settings-column">{#if draft}<section class="settings-card" aria-labelledby="settings-folders"><h2 id="settings-folders">{t('settingsFolders')}</h2>{#each [{key:'mods_dir' as FolderKey,name:t('gameModsFolder')},{key:'library_dir' as FolderKey,name:t('libraryFolder')}] as f}<label>{f.name}<div class="path-input"><input id={f.key} bind:value={draft[f.key]}/><button title={t('chooseFolder')} onclick={()=>void run(async()=>{const p=await open({directory:true});if(p&&draft)draft[f.key]=f.key==='paks_dir'?(await invoke<string|null>('detect_paks_dir',{picked:p}))??p:p})}><IconFolder size={18}/></button>{#if f.key==='paks_dir'}<button title={t('detectPaks')} aria-label={t('detectPaks')} onclick={()=>void run(async()=>{const p=await invoke<string|null>('detect_paks_dir',{});if(p&&draft)draft.paks_dir=p;else message='pakNotFound'})}><IconSearch size={18}/></button>{/if}</div></label>{#if f.key==='paks_dir'}<p class="muted">{t('pakModsHint')}</p>{#if data?.mod_enabler!=null&&draft.paks_dir===data.settings.paks_dir}<div class="mod-enabler-status"><span class:ok={data.mod_enabler}>{t(data.mod_enabler?'modEnablerStatusOk':'modEnablerStatusMissing')}</span>{#if data.game_dir}<button onclick={()=>void run(async()=>{await openFolder(data!.game_dir!)})}>{t('openGameFolder')}</button>{/if}<button onclick={()=>void openEnablerPage()}>{t('downloadModEnabler')}</button><button disabled={busy||updating} onclick={()=>void chooseModEnabler()}>{t('installModEnabler')}</button></div>{/if}{/if}{#if f.key==='library_dir'}<label class="checkbox-option"><input type="checkbox" bind:checked={draft.scan_subfolders}/><span>{t('scanSubfolders')}</span></label><p class="muted scan-hint">{t('managedFolderHint')}</p>{/if}{/each}<label>{t('downloadFolder')}<div class="path-input"><input id="downloads_dir" bind:value={draft.downloads_dir} placeholder={downloadFolder({...draft,downloads_dir:''})}/><button title={t('chooseDownloadFolder')} onclick={()=>void run(async()=>{const p=await open({directory:true,title:t('downloadFolder')});if(p&&draft)draft.downloads_dir=p})}><IconFolder size={18}/></button></div></label><p class="muted">{t('downloadFolderHint')}</p>  <label for="staging_dir">{t('stagingLocation')}</label>
@@ -464,11 +598,11 @@
   </div>
  </section>{:else}
   <header><div class="navigation-buttons" role="group" aria-label={t('navigation')}><button class="icon" title={t('back')} aria-label={t('back')} disabled={!canBack||updating} onclick={()=>historyMove(-1)}><IconArrowLeft size={18}/></button><button class="icon" title={t('forward')} aria-label={t('forward')} disabled={!canForward||updating} onclick={()=>historyMove(1)}><IconArrowRight size={18}/></button></div><div class="search"><IconSearch size={20}/><input bind:this={input} title="Ctrl K" value={sourcesView?sourceQuery:query} oninput={e=>{if(sourcesView)sourceQuery=e.currentTarget.value;else query=e.currentTarget.value}} placeholder={t(sourcesView?'searchSources':'searchPlaceholder')} aria-label={t(sourcesView?'searchSources':'search')}/>{#if sourcesView&&sourceQuery}<button class="icon" aria-label={t('clearSourceSearch')} onclick={()=>sourceQuery=''}><IconX size={15}/></button>{/if}</div><button class="icon" title={t('refresh')} disabled={busy||updating} onclick={()=>void run(refresh)}><IconRefresh size={18} class={busy&&!operationLabel?'spin':''}/></button></header>
-  <div class="page-title managed-title"><div class="library-heading"><h1 title={sourcesView?t('sourceFolders'):folder?currentFolder?.name??folderName(folder):legacyView?t('legacyPakMods'):t('yourLibrary')}>{sourcesView?t('sourceFolders'):folder?currentFolder?.name??folderName(folder):legacyView?t('legacyPakMods'):t('yourLibrary')}</h1><p>{sourcesView?t('sourceCount',{count:managedRoots.length}):t('folderModCount',{count:filtered.length})}</p>{#if !sourcesView}<button class="icon library-help" aria-label={t('managedCollectionHint')}><IconInfoCircle size={16}/><span class="library-help-tooltip" aria-hidden="true">{t('managedCollectionHint')}</span></button>{/if}</div><div class="actions"><button class="icon" aria-label={t('scanComputer')} title={t('scanComputer')} disabled={busy||updating||!data} onclick={openDiscovery}><IconZoomScan size={17}/></button>{#if sourcesView}<button class="primary" disabled={busy||updating||!data} onclick={addSource}><IconPlus size={17}/>{t('addSource')}</button>{:else}<button class="icon" aria-label={t('importZip')} title={t('importZip')} disabled={busy||updating||!data} onclick={addZip}><IconFileZip size={17}/></button><button class="primary" disabled={busy||updating||!data} onclick={add}><IconPlus size={17}/>{t('addMod')}</button>{/if}</div></div>
+  <div class="page-title managed-title"><div class="library-heading"><h1 title={sourcesView?t('sourceFolders'):folder?currentFolder?.name??folderName(folder):legacyView?t('legacyPakMods'):t('yourLibrary')}>{sourcesView?t('sourceFolders'):folder?currentFolder?.name??folderName(folder):legacyView?t('legacyPakMods'):t('yourLibrary')}</h1><p>{sourcesView?t('sourceCount',{count:managedRoots.length}):t('folderModCount',{count:visibleCards.length})}</p>{#if !sourcesView}<button class="icon library-help" aria-label={t('managedCollectionHint')}><IconInfoCircle size={16}/><span class="library-help-tooltip" aria-hidden="true">{t('managedCollectionHint')}</span></button>{/if}</div><div class="actions"><button class="icon" aria-label={t('scanComputer')} title={t('scanComputer')} disabled={busy||updating||!data} onclick={openDiscovery}><IconZoomScan size={17}/></button>{#if sourcesView}<button class="primary" disabled={busy||updating||!data} onclick={addSource}><IconPlus size={17}/>{t('addSource')}</button>{:else}<button class="icon" aria-label={t('importZip')} title={t('importZip')} disabled={busy||updating||!data} onclick={addZip}><IconFileZip size={17}/></button><button class="primary" disabled={busy||updating||!data} onclick={add}><IconPlus size={17}/>{t('addMod')}</button>{/if}</div></div>
   {#if modChecksDone&&libraryMods.some(m=>!!modCheckErrors[m.id])}<div class="notice error check-log-notice"><span>{t('checkLogFailedCount',{count:libraryMods.filter(m=>!!modCheckErrors[m.id]).length})}</span><button onclick={openCheckLog}>{t('viewCheckLog')}</button></div>{/if}
   {#if updatePrompt&&availableVersion&&!appUpdateError}<div class="notice app-update-notice" role="status" aria-label={t('appUpdates')}><span><strong>{t('newVersion',{version:availableVersion})}</strong><small>{t('appUpdateRestartHint')}</small></span><button disabled={busy||updating||checkingApp||processing||pendingCount>0} onclick={()=>void installAppUpdate()}>{t('installUpdate')}</button><button onclick={()=>updatePrompt=false}>{t('updateLater')}</button></div>{/if}
   {#if appUpdateError}<div class="notice app-update-notice" role="status" aria-label={t('appUpdates')}><span><strong>{t(updateStatus)}</strong><small>{t('appUpdateLibraryAvailable')}</small><small class="app-update-detail">{appUpdateError}</small></span><button disabled={busy||updating||checkingApp||processing||pendingCount>0} onclick={()=>void (installFailed?installAppUpdate():updates())}>{t('retryAppUpdate')}</button><button class="icon" aria-label={t('close')} onclick={()=>appUpdateError=''}><IconX size={16}/></button></div>{/if}
-  {#if error}<div class="notice error" role="alert">{t('operationFailed')}: {errorMessage}<button class="icon" onclick={()=>error=''} aria-label={t('closeError')}><IconX size={16}/></button></div>{/if}
+  {#if error&&!conflictAction&&variantDialog===null}<div class="notice error" role="alert">{t('operationFailed')}: {errorMessage}<button class="icon" onclick={()=>error=''} aria-label={t('closeError')}><IconX size={16}/></button></div>{/if}
   {#if message}<div class="notice" role="status">{t(message as TranslationKey,{version:update?.version??'',...messageParams})}</div>{/if}
   {#if data?.mod_enabler===false&&!enablerNoticeHidden&&!legacyView&&legacyMods.length}<div class="notice mod-enabler-notice" role="status"><span>{t('modEnablerMissingNotice')}</span><button onclick={()=>void openEnablerPage()}>{t('downloadModEnabler')}</button><button disabled={busy||updating} onclick={()=>void chooseModEnabler()}>{t('installModEnabler')}</button><button class="icon" aria-label={t('close')} onclick={()=>enablerNoticeHidden=true}><IconX size={16}/></button></div>{/if}
   {#if updating&&update}<div class="notice" role="status">{t('applyingUpdate')}</div>{/if}
@@ -480,7 +614,7 @@
   <div class="library-toolbar">
    <div class="library-scopes" class:has-tags={allTags.length>0}>
     <div class="source-scope"><IconFolder size={14}/><select aria-label={t('browseSource')} value={currentFolder?.root??''} onchange={e=>{if(e.currentTarget.value)browse(e.currentTarget.value);else navigate({folder:'',selected:'',manageSources:false})}}><option value="">{t('allSources')}</option>{#each folderTree.filter(f=>f.parent===null) as root}<option value={root.path}>{rootLabel(root)}</option>{/each}</select></div>
-    <select class="status-filter" aria-label={t('status')} title={t('status')} value={filter} onchange={e=>navigate({filter:e.currentTarget.value})}><option value="all">{t('allMods')}</option><option value="enabled">{t('enabled')}</option><option value="disabled">{t('disabled')}</option><option value="updates">{t('modUpdatesFilter',{count:modUpdateCount})}</option></select>
+    <select class="status-filter" aria-label={t('status')} title={t('status')} value={filter} onchange={e=>navigate({filter:e.currentTarget.value})}><option value="all">{t('allMods')}</option><option value="enabled">{t('enabled')}</option><option value="disabled">{t('disabled')}</option><option value="updates">{t('modUpdatesFilter',{count:modUpdateCount})}</option><option value="conflicts" disabled={!conflictsById.size&&filter!=='conflicts'}>{t('modConflicts')}</option></select>
     <div class="library-sort" title={t('sortBy')}><IconArrowsSort size={14}/><select aria-label={t('sortBy')} value={librarySort} onchange={e=>setLibrarySort(e.currentTarget.value as LibrarySort)}><option value="recommended">{t('sortRecommended')}</option><option value="newest">{t('sortNewest')}</option><option value="oldest">{t('sortOldest')}</option><option value="nameAsc">{t('sortNameAsc')}</option><option value="nameDesc">{t('sortNameDesc')}</option></select></div>
     {#if allTags.length}<div class="tag-scope" class:active={!!tagFilter} title={t('filterTags')}><IconTag size={14}/><select aria-label={t('filterTags')} bind:value={tagFilter}><option value="">{t('allTags')}</option>{#each allTags as tag}<option value={tag}>{tag}</option>{/each}</select></div>{/if}
    </div>
@@ -492,6 +626,10 @@
    </div>
   </div>
   <section class="mod-list" bind:this={modList} aria-label={t('modList')}>
+  {#if allModsPage&&data}
+   <ModConflicts report={conflictReport} loading={conflictLoading} error={conflictRevision===libraryRevision?conflictError:''} disabled={busy||updating}
+    onscan={()=>void scanConflicts()} oninspect={inspectConflict} canInspect={id=>libraryMods.some(mod=>mod.id===id)}/>
+  {/if}
   {#if folder}<div class="folder-breadcrumb"><button onclick={()=>navigate({folder:'',selected:''})}>{t('allMods')}</button><IconChevronRight size={12}/><span title={folder}>{folder}</span>{#if currentFolder?.parent}<button class="icon" title={t('parentFolder')} aria-label={t('parentFolder')} onclick={()=>browse(currentFolder!.parent!)}>↑</button>{/if}</div>{/if}
   {#if !query.trim()&&!tagFilter&&folder&&childFolders.length}<div class="folder-cards">{#each childFolders as entry}<button title={entry.path} use:contextTarget={{kind:'folder',path:entry.path}} onclick={()=>browse(entry.path)}><IconFolder size={23}/><span>{entry.parent===null?rootLabel(entry):entry.name}<small>{t('folderModCount',{count:entry.count})}</small></span><IconChevronRight size={14}/></button>{/each}</div>{/if}
   <div class="mod-items" class:mod-grid={view==='grid'} bind:this={modItems}>
@@ -499,17 +637,39 @@
   {#if showGroups}<h3 class="mod-group-head"><span>{categoryLabel(group.category)}</span><small>{group.mods.length}</small></h3>{/if}
   {#each group.mods as mod (mod.id)}
    {@const origin=modOrigin(mod)}
-   <div class="mod-card"><button class="mod-row" use:contextTarget={{kind:'mod',id:mod.id}} class:selected={active?.id===mod.id} aria-pressed={active?.id===mod.id} onclick={()=>selected=mod.id}>
+   {@const key=variantKey(mod)}
+   {@const copies=key===null?[]:variantGroups.get(key)??[]}
+   {@const conflictMod=conflictsById.has(mod.id)?mod:copies.find(copy=>conflictsById.has(copy.id))}
+   {@const conflict=conflictMod?conflictsById.get(conflictMod.id):undefined}
+   {@const added=libraryDate(mod.added_at)}
+   <div class="mod-card" class:has-conflict={!!conflict} class:has-copies={copies.length>1} use:contextTarget={{kind:'mod',id:mod.id}}><div class="mod-card-body"><button class="mod-row" class:selected={active?.id===mod.id} aria-pressed={active?.id===mod.id} onclick={()=>selected=mod.id}>
     <div class="thumb"><ModThumbnail path={mod.thumbnail} name={mod.name||mod.project} large={view==='grid'}/></div>
     <div class="mod-title"><strong title={mod.name||mod.project}>{mod.name||mod.project}</strong><span>{mod.author||t('unknownAuthor')}</span><span class="mod-origin" class:sr-only={origin.kind==='local'&&!mod.legacy} data-provider={origin.kind} title={`${t('modSource')}: ${origin.label||t('localFiles')}`}>{mod.legacy?t('legacyPak'):origin.label||t('localFiles')}</span>{#if modChecks[mod.id]?.status==='available'}<span class="mod-update-badge" title={`${t('modUpdateAvailable')} · ${modChecks[mod.id]?.latest_version||t('latestRelease')}`}>{t('modUpdateAvailable')}</span>{/if}{#if mod.tags?.length}<span class="mod-tags" title={mod.tags.join(' · ')}>{mod.tags.join(' · ')}</span>{/if}</div>
     <span class:enabled={mod.enabled} class="status" class:sr-only={!mod.archive}>{mod.archive?t('downloadedArchive'):mod.enabled?t('enabled'):t('disabled')}</span>
    </button>
    {#if !mod.archive}<button class="mod-toggle" role="switch" aria-checked={mod.enabled} aria-label={`${t(mod.enabled?'disableMod':'enableMod')}: ${mod.name||mod.project}`} title={t(mod.enabled?'disableMod':'enableMod')} disabled={busy||updating} onclick={()=>toggle(mod)}><span></span></button>{/if}
    </div>
+   {#if copies.length>1}
+    <div class="mod-variants-bar">
+     <span>{#if mod.version}{t('version')} {mod.version}{/if}{#if mod.version&&added} · {/if}{#if added}<time datetime={added.toISOString()}>{dateFormat.format(added)}</time>{/if}</span>
+     <button disabled={busy||updating} onclick={()=>openVariants(mod)}>{t('modCopiesCount',{count:copies.length})}</button>
+    </div>
+   {/if}
+   {#if conflict&&conflictMod}
+    <div class="mod-conflict-bar" class:strong={conflict.strong}>
+     <IconAlertTriangle size={15}/>
+     <div class="mod-conflict-badge">
+      <span>{t(conflict.strong?'conflictStrong':'conflictOverlap')} · {conflict.count}</span>
+      {#if conflict.peer}<small title={conflict.peer}>{conflict.peer}</small>{/if}
+     </div>
+     <button disabled={busy||updating} aria-label={t('conflictFixFor',{name:mod.name||mod.project})} onclick={()=>openConflictAction(conflictMod!)}>{t('conflictFix')}</button>
+    </div>
+   {/if}
+   </div>
   {/each}
   {/each}
   </div>
-  {#if !data&&!error}<div class="empty" role="status"><IconRefresh size={30} stroke={1.5} class="spin"/><h2>{t('loadingLibrary')}</h2><p>{t('loadingLibraryHint')}</p></div>{:else if filtered.length===0&&(!childFolders.length||query.trim()||tagFilter)}<div class="empty"><IconBox size={42} stroke={1}/><h2>{query?t('noResults'):legacyView&&!folder?t('legacyEmptyTitle'):t('emptyTitle')}</h2><p>{query?t('noResultsHint'):legacyView&&!folder?t('legacyEmptyHint'):t('emptyHint')}</p>{#if !query&&legacyView&&!folder}<button onclick={addZip} disabled={!data||busy}>{t('importZip')} <IconArrowUpRight size={16}/></button>{:else if !query}<button onclick={add} disabled={!data||busy}>{t('chooseModFolder')} <IconArrowUpRight size={16}/></button>{/if}</div>{/if}
+  {#if !data&&!error}<div class="empty" role="status"><IconRefresh size={30} stroke={1.5} class="spin"/><h2>{t('loadingLibrary')}</h2><p>{t('loadingLibraryHint')}</p></div>{:else if filtered.length===0&&(!childFolders.length||query.trim()||tagFilter)}<div class="empty"><IconBox size={42} stroke={1}/><h2>{query||filter==='conflicts'?t('noResults'):legacyView&&!folder?t('legacyEmptyTitle'):t('emptyTitle')}</h2><p>{filter==='conflicts'?t('conflictNoMatches'):query?t('noResultsHint'):legacyView&&!folder?t('legacyEmptyHint'):t('emptyHint')}</p>{#if !query&&legacyView&&!folder&&filter!=='conflicts'}<button onclick={addZip} disabled={!data||busy}>{t('importZip')} <IconArrowUpRight size={16}/></button>{:else if !query&&filter!=='conflicts'}<button onclick={add} disabled={!data||busy}>{t('chooseModFolder')} <IconArrowUpRight size={16}/></button>{/if}</div>{/if}
   </section>
   <ResizableInspector>
    <section class="inspector" id="mod-inspector" use:contextTarget={active?{kind:'mod',id:active.id}:{kind:'library'}} aria-label={t('modDetails')}>
@@ -528,7 +688,7 @@
        <div class="inspector-body">
         <details class="inspector-section"><summary><IconChevronRight size={14}/><span>{t('description')}</span></summary><div class="section-content"><RichDescription text={modDescription(active)||t('noDescription')} onopen={url=>void run(async()=>{await openUrl(url)})}/></div></details>
         <details class="inspector-section"><summary><IconChevronRight size={14}/><span>{t('modDetails')}</span></summary><div class="section-content">
-         <dl class="mod-facts"><div><dt>{t('version')}</dt><dd>{active.version||'—'}</dd></div><div><dt>{t('status')}</dt><dd>{active.archive?t('notInstalled'):active.enabled?t('enabled'):t('disabled')}</dd></div>{#if !active.archive}<div><dt>{t('managedBy')}</dt><dd>{active.managed?'Better Mod Manager':t('outsideApp')}</dd></div>{/if}</dl>
+         <dl class="mod-facts"><div><dt>{t('version')}</dt><dd>{active.version||'—'}</dd></div>{#if libraryDate(active.added_at)}{@const added=libraryDate(active.added_at)!}<div><dt>{t('modAddedAt')}</dt><dd><time datetime={added.toISOString()}>{dateFormat.format(added)}</time></dd></div>{/if}<div><dt>{t('status')}</dt><dd>{active.archive?t('notInstalled'):active.enabled?t('enabled'):t('disabled')}</dd></div>{#if !active.archive}<div><dt>{t('managedBy')}</dt><dd>{active.managed?'Better Mod Manager':t('outsideApp')}</dd></div>{/if}</dl>
          {#if active.archive}<p class="external-note">{t('archiveLibraryHint')}</p>{:else if active.legacy}<p class="external-note">{t('legacyNote')}</p>{:else if !active.managed}<p class="external-note">{inGame(active)?t('externalNote'):t('sourceNote')}</p>{/if}
         </div></details>
         <ModMetadata mod={active} disabled={busy||updating} onopen={url=>void run(async()=>{await openUrl(url)})} ontags={tags=>saveTags(active!,tags)}/>
@@ -582,12 +742,43 @@
  {#if error}<p class="form-error" role="alert">{t('operationFailed')}: {errorMessage}</p>{/if}
  </div></div>{/if}
 
+{#if variantDialog!==null}
+ <div class="overlay"><div class="modal mod-variants-modal" use:focusDialog role="dialog" aria-modal="true" aria-labelledby="mod-variants-title" tabindex="-1">
+  <ModVariants copies={dialogCopies} disabled={busy||updating} working={usingVariant} error={error?errorMessage:''} onclose={()=>variantDialog=null} onview={viewVariant} onuse={mod=>void useVariant(mod)}/>
+ </div></div>
+{/if}
+
+{#if conflictAction}
+ <div class="overlay"><div class="modal conflict-action-modal" use:focusDialog role="dialog" aria-modal="true" aria-labelledby="conflict-action-title" tabindex="-1">
+  <div class="modal-head">
+   <h2 id="conflict-action-title">{t('conflictFixTitle')}</h2>
+   <button class="icon" disabled={busy} aria-label={t('close')} onclick={()=>conflictAction=null}><IconX size={20}/></button>
+  </div>
+  <p class="muted">{t('conflictFixPrompt')}</p>
+  {#if error}<p class="form-error" role="alert">{errorMessage}</p>{/if}
+  {#if busy&&operationLabel}<p class="muted" role="status">{operationLabel}</p>
+  {:else if conflictLoading||conflictRevision!==libraryRevision}<p class="muted" role="status">{t('conflictScanning')}</p>
+  {:else if conflictError}<p class="form-error" role="alert">{conflictError}</p>
+  {:else if !conflictChoices.length}<p class="muted">{t('conflictFixNoChoices')}</p>{/if}
+  <ul class="conflict-action-list">
+   {#each conflictChoices as choice (choice.mod_id)}
+    <li>
+     <div><strong>{choice.name}</strong><small>{choice.path}</small></div>
+     <button disabled={busy||updating||conflictLoading} aria-label={t('conflictDisableNamed',{name:choice.name})} onclick={()=>void resolveConflict(choice.mod_id)}>{t(choice.mod_id===conflictAction.id?'conflictDisableCurrent':'disableMod')}</button>
+    </li>
+   {/each}
+  </ul>
+ </div></div>
+{/if}
+
 {#if onboardingOpen}<div class="overlay"><div class="modal onboarding-modal" use:focusDialog role="dialog" aria-modal="true" aria-label={t('onboardingTitle')} tabindex="-1"><Onboarding bind:nexusKey bind:curseforgeKey nexusSaving={nexusKeySaving} curseforgeSaving={curseforgeKeySaving} disabled={updating} onnexus={openNexusKeys} oncurseforge={()=>void run(async()=>{await openUrl(CURSEFORGE_KEYS_URL)})} onchangenexus={changeNexusKey} onchangecurseforge={changeCurseforgeKey} ondone={()=>onboardingOpen=false}/>{#if error}<p class="form-error" role="alert">{t('operationFailed')}: {errorMessage}</p>{/if}</div></div>{/if}
 {#if downloadsOpen}<div class="overlay downloads-overlay"><div class="downloads-panel" use:focusDialog role="dialog" aria-modal="true" aria-label={t('downloads')} tabindex="-1"><Downloads {jobs} paused={queuePaused} path={downloadFolder(data?.settings)} onclose={()=>downloadsOpen=false} onpause={()=>queuePaused=!queuePaused} oncancel={job=>void cancelDownload(job)} onretry={retryDownload} onclear={()=>jobs=jobs.filter(pendingDownload)} onopen={path=>void run(async()=>{if(/^https?:\/\//.test(path))await openUrl(path);else await openFolder(path)})} onlink={raw=>void receiveLink(raw)} onfolder={()=>void chooseDownloadFolder()} onsettings={openSettings}/>{#if error}<p class="form-error" role="alert">{t('operationFailed')}: {errorMessage}</p>{/if}</div></div>{/if}
 
 {#if context}{#key context}<ContextMenu x={context.x} y={context.y} items={contextItems} onclose={closeContext}/>{/key}{/if}
 
 {#if checkLogsOpen}<div class="overlay check-log-overlay"><div class="check-log-panel" role="dialog" aria-modal="true" aria-label={t('modCheckLog')} tabindex="-1" use:focusDialog><ModCheckLog entries={checkLogs} path={checkLogPath} loading={checkLogLoading} error={checkLogError} copied={checkLogCopied} copyFallback={checkLogFallback} onclose={()=>checkLogsOpen=false} onrefresh={()=>void loadCheckLog()} oncopy={entries=>void copyCheckLog(entries)} onsettings={openSettings} oninspect={inspectCheckLog} caninspect={entry=>libraryMods.some(m=>m.id===entry.mod_id||m.project===entry.project)}/></div></div>{/if}
+
+
 
 <DownloadHandoff bind:this={downloadHandoff}/>
 

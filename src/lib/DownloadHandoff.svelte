@@ -15,7 +15,7 @@
   if(flight.id!==sequence||!flight.target.isConnected)return;
   for(const animation of pulses)animation.cancel();
   if(motion){const icon=flight.target.querySelector('svg');if(icon)pulse(icon,[{transform:'scale(1)'},{transform:'scale(1.3)',offset:.4},{transform:'scale(1)'}],360)}
-  pulse(flight.target,[{backgroundColor:'#eb795e38',boxShadow:'inset 0 0 0 1px #eb795e80'},{backgroundColor:'transparent',boxShadow:'inset 0 0 0 1px #eb795e00'}],1400);
+  pulse(flight.target,[{backgroundColor:'rgb(var(--accent-rgb) / 22%)',boxShadow:'inset 0 0 0 1px rgb(var(--accent-rgb) / 52%)'},{backgroundColor:'transparent',boxShadow:'inset 0 0 0 1px transparent'}],1400);
   const rect=flight.target.getBoundingClientRect();
   arrival={id:flight.id,x:rect.left,y:rect.top};
   clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>arrival=null,1800);
@@ -54,7 +54,7 @@
 </div>
 
 <style>
- .download-handoff-flight{position:fixed;z-index:3;width:44px;height:44px;display:flex;align-items:center;justify-content:center;pointer-events:none;color:#211713;background:#eb795e;border:1px solid #ffb7a0;border-radius:12px;box-shadow:0 5px 24px #eb795e45;will-change:transform,opacity}
+ .download-handoff-flight{position:fixed;z-index:3;width:44px;height:44px;display:flex;align-items:center;justify-content:center;pointer-events:none;color:var(--on-primary);background:var(--primary);border:1px solid var(--accent-text);border-radius:12px;box-shadow:0 5px 24px rgb(var(--accent-rgb) / 27%);will-change:transform,opacity}
  .download-handoff-status{position:fixed;z-index:3;transform:translateY(-100%);pointer-events:none}
- .download-handoff-notice{display:block;max-width:min(260px,calc(100vw - 28px));padding:9px 12px;border:1px solid #eb795e50;border-radius:6px;background:#30241f;color:#f2c2b3;box-shadow:0 5px 20px #0005;font-size:11px;line-height:1.5}
+ .download-handoff-notice{display:block;max-width:min(260px,calc(100vw - 28px));padding:9px 12px;border:1px solid rgb(var(--accent-rgb) / 31%);border-radius:6px;background:var(--surface-raised);color:var(--accent-text);box-shadow:0 5px 20px #0005;font-size:11px;line-height:1.5}
 </style>

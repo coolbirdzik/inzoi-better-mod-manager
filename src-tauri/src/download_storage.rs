@@ -169,7 +169,7 @@ pub(crate) fn download_root(folder: &Path, record: &serde_json::Value) -> Result
     ))
 }
 
-fn hash(path: &Path) -> Result<(u64, String)> {
+pub(crate) fn hash(path: &Path) -> Result<(u64, String)> {
     let mut file = fs::File::open(path).map_err(err)?;
     let mut hasher = Sha256::new();
     let mut bytes = 0;

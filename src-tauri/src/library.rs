@@ -111,6 +111,14 @@ pub(crate) fn catalogue(store: &Store) -> (Vec<Mod>, Vec<String>) {
                     .into_owned()
             });
             seen.insert(path_key(&deployed));
+        } else if let Some(deployed) = m.deployed_path.as_ref() {
+            if fs::read_to_string(Path::new(deployed).join(".inzoimm-owner"))
+                .ok()
+                .as_deref()
+                == Some(&m.id)
+            {
+                seen.insert(path_key(deployed));
+            }
         }
         // Managed names/descriptions can be edited independently; refresh the
         // original metadata without overwriting those app-level edits.
@@ -125,6 +133,9 @@ pub(crate) fn catalogue(store: &Store) -> (Vec<Mod>, Vec<String>) {
                 m.thumbnail = current.thumbnail;
             }
             m.metadata = current.metadata;
+            if !current.version.is_empty() {
+                m.version = current.version;
+            }
             if m.source.is_empty() {
                 m.source = current.source;
             }

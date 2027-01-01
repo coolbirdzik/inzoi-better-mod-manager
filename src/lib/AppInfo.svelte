@@ -25,11 +25,11 @@
 
 <style>
  .app-info{display:flex;flex-wrap:wrap;align-items:center;gap:2px;min-width:0;flex-shrink:0}
- .app-version{font-size:10px;color:#77717c;font-variant-numeric:tabular-nums;margin-right:4px}
- a{display:flex;align-items:center;justify-content:center;width:24px;height:24px;color:#8b868f;text-decoration:none;border-radius:5px;transition:background .15s,color .15s}
+ .app-version{font-size:10px;color:var(--subtle);font-variant-numeric:tabular-nums;margin-right:4px}
+ a{display:flex;align-items:center;justify-content:center;width:24px;height:24px;color:var(--muted);text-decoration:none;border-radius:5px;transition:background .15s,color .15s}
  a :global(svg){flex-shrink:0}
  a:hover{background:#ffffff0a;color:#fff}
  a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
- .donate:hover{color:#efab98}
+ .donate:hover{color:var(--accent-text)}
  .form-error{flex-basis:100%;font-size:11px;line-height:1.6;overflow-wrap:anywhere;margin:8px 0 0}
 </style>

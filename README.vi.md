@@ -2,13 +2,13 @@
 
 [English](README.md) · Tiếng Việt
 
-![Thư viện mod](docs/images/library-grid.jpg)
+![Trang Tất cả mod với giao diện xanh dương, tóm tắt xung đột và dấu cảnh báo trên thẻ mod](docs/images/library-grid.jpg)
 
 Tôi đã bị mất hết mod từ Vortex, nên quyết định tự làm ứng dụng này để quản lý mod inZOI tốt hơn và chủ động giữ dữ liệu của mình.
 
 Đây là trải nghiệm cá nhân dẫn đến việc tạo dự án, không phải kết luận kỹ thuật về nguyên nhân mất dữ liệu hay khẳng định lỗi cụ thể của Vortex.
 
-Ứng dụng desktop viết bằng **Svelte 5, Tauri 2 và Rust**, giao diện lấy cảm hứng từ Raycast.
+Ứng dụng desktop viết bằng **Svelte 5, Tauri 2 và Rust**, với giao diện tối tông xanh dương lấy cảm hứng từ Raycast.
 
 ## Định hướng
 
@@ -18,6 +18,20 @@ Tôi đã bị mất hết mod từ Vortex, nên quyết định tự làm ứng
 - Nhận liên kết Nexus `nxm://inzoi/...` thường dùng bởi Vortex.
 - Cập nhật ứng dụng từ GitHub Releases bằng gói có chữ ký.
 - Build Windows và macOS.
+
+## Kiểm tra xung đột trong Tất cả mod
+
+Mở **Tất cả mod** để chạy quét chỉ đọc trong nền. Dòng **Xung đột mod** hiển thị tóm tắt. Mở rộng dòng này để xem mod, file và đích bị trùng, hoặc chọn **Xung đột mod** trong bộ lọc **Trạng thái** để chỉ hiện mod được đánh dấu. Nút quét lại nằm ngay trên dòng kết quả.
+
+Thẻ mod liên quan hiện cảnh báo và tên một mod đang đụng. Bấm **Xử lý** để chọn bản muốn dùng nếu trùng dự án, hoặc chọn mod muốn tắt nếu là xung đột khác. Thư viện sẽ quét lại sau khi thay đổi.
+
+Các bản cùng `ProjectName` xuất hiện trên một thẻ. Mở nút hiển thị số bản để so sánh ảnh, phiên bản, tác giả, nguồn, đường dẫn, trạng thái và ngày giờ thêm. Nếu đã lưu metadata từ nguồn tải, app cũng hiển thị ngày giờ phát hành của file khi có thông tin. **Xem mod** mở chi tiết của bản đó. **Dùng bản này** bật bản bạn chọn, tắt các bản khác của cùng dự án và giữ chúng trong thư viện.
+
+App kiểm tra `ProjectName` trùng nhau, các thao tác `JsonPatch` chồng lấn và asset Unreal trùng đường dẫn trong PAK/IoStore. Báo cáo ghi rõ các index không đọc được và bỏ qua PAK cũ khi thiếu Mod Enabler. Kết quả dựa trên file trên đĩa. Thứ tự nạp và hành vi Lua cần kiểm tra trong game.
+
+Skeleton gốc, material chuẩn và bảng chữ do nhiều gói ModKit đóng kèm được liệt kê trong **Phụ thuộc ModKit dùng chung**. Thẻ mod vẫn hiện cảnh báo khi có ghi đè được khai báo hoặc bản vá dữ liệu chồng lấn.
+
+![Dạng danh sách lọc các mod được đánh dấu, với phần xung đột mở ngay trong thư viện](docs/images/library-list.jpg)
 
 ## Phát triển
 
